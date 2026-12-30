@@ -1,5 +1,11 @@
 # School Administration
 
+<!-- DS9-discovery -->
+**School management system in C# and .NET — source code, local demo and automated tests.**
+
+School attendance tracking, revision-controlled corrections and attendance history using synthetic student identifiers. Includes a browser workspace, terminal mode and guided engineering tour. A focused learning and portfolio project, not a production management system.
+<!-- /DS9-discovery -->
+
 <!-- DS9-tour-intro -->
 **Correct attendance records without silently erasing their history.**
 
