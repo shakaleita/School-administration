@@ -1,0 +1,14 @@
+**/bin/
+**/obj/
+.vs/
+*.user
+*.suo
+.env
+.env.*
+*.pfx
+*.key
+*.db
+*.mdf
+*.ldf
+*.bak
+TestResults/
