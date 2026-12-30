@@ -25,6 +25,10 @@ internal static class Entry
                 {
                     using (var app = new Journal(temp.FullName))
                     {
+                        bool locked=false;
+                        try { using var conflicting = new Journal(temp.FullName); }
+                        catch(IOException) { locked=true; }
+                        if(!locked) throw new Exception("Duplicate local session was not rejected");
                         foreach (var command in DomainSession.Scenario) app.Execute(command);
                         var previous = app.Count;
                         var rejected = false;
@@ -37,7 +41,13 @@ internal static class Entry
                     {
                         if (restored.Count == 0 || restored.Execute(DomainSession.Query) != DomainSession.Expected) throw new Exception("Restart state mismatch");
                     }
-                    Console.WriteLine("PASS: command validation, rejected mutation, durable restart");
+                    var corrupted=Path.Combine(temp.FullName,"journal-v1.json");
+                    File.WriteAllText(corrupted,"{ invalid");
+                    bool stopped=false;
+                    try { using var invalid = new Journal(temp.FullName); }
+                    catch(JsonException) { stopped=true; }
+                    if(!stopped||File.ReadAllText(corrupted)!="{ invalid")throw new Exception("Corrupt journal was not preserved and rejected");
+                    Console.WriteLine("PASS: exclusive session, command validation, rejected mutation, durable restart, corrupt journal fails closed");
                     return 0;
                 }
                 finally { temp.Delete(true); }
@@ -47,7 +57,7 @@ internal static class Entry
             if (string.IsNullOrWhiteSpace(local)) throw new InvalidOperationException("Local data directory unavailable");
             var directory = Path.Combine(local, "DigitalSolution9", DomainSession.Slug);
             using var journal = new Journal(directory);
-            if(args.Length==1) { WebShell.Run(journal); return 0; }
+            if(args.Length==1) { Console.WriteLine("Data directory: "+directory); WebShell.Run(journal); return 0; }
             Console.WriteLine("DS9 | " + DomainSession.Title + " | Local demo");
             Console.WriteLine("Synthetic identifiers only. No real patient, pupil, employee or financial information.");
             Console.WriteLine("Data directory: " + directory);
@@ -182,6 +192,7 @@ internal static class WebShell
     {
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [], EnvironmentName = "Production" });
         builder.Logging.ClearProviders();
+        builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(o=>{o.ValueCountLimit=16;o.KeyLengthLimit=32;o.ValueLengthLimit=512;});
         builder.WebHost.ConfigureKestrel(o => { o.AddServerHeader=false; o.Listen(System.Net.IPAddress.Loopback,0); o.Limits.MaxRequestBodySize=8192; });
         var app=builder.Build();
         long version=0;
@@ -205,14 +216,14 @@ internal static class WebShell
         app.MapGet("/",()=>Results.Content(Page(null,0,null,false,[]),"text/html; charset=utf-8"));
         app.MapPost("/login",async (HttpContext context)=>
         {
-            if(!context.Request.HasFormContentType)return Results.StatusCode(415);
+            if(!string.Equals(context.Request.ContentType?.Split(';')[0].Trim(),"application/x-www-form-urlencoded",StringComparison.OrdinalIgnoreCase))return Results.StatusCode(415);
             var form=await context.Request.ReadFormAsync();
             if(form["token"].Count!=1||!Equal(form["token"].ToString(),token))return Results.StatusCode(403);
             lock(journal){ version=checked(version+1); return Results.Content(Page(token,journal.Count,null,false,journal.Recent(),version),"text/html; charset=utf-8"); }
         });
         app.MapPost("/run",async (HttpContext context)=>
         {
-            if(!context.Request.HasFormContentType)return Results.StatusCode(415);
+            if(!string.Equals(context.Request.ContentType?.Split(';')[0].Trim(),"application/x-www-form-urlencoded",StringComparison.OrdinalIgnoreCase))return Results.StatusCode(415);
             var form=await context.Request.ReadFormAsync();
             if(form["token"].Count!=1||!Equal(form["token"].ToString(),token))return Results.StatusCode(403);
             lock(journal)
