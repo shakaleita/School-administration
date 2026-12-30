@@ -17,6 +17,7 @@ internal static class Entry
         CultureInfo.CurrentUICulture = CultureInfo.InvariantCulture;
         try
         {
+            if(args.Length==2 && args[0]=="--verify-backup") { Console.WriteLine($"PASS: {Recovery.Verify(args[1])} operations replayed in isolation; no workspace changed."); return 0; }
             if (args.Length == 1 && args[0] == "--tour") return GuidedTour.Print();
             if (args.Length == 1 && args[0] == "--web-self-test") { WebShell.Test().GetAwaiter().GetResult(); return 0; }
             if (args.Length == 1 && args[0] == "--self-test")
@@ -37,6 +38,7 @@ internal static class Entry
                         catch (Exception e) when (e is ArgumentException or InvalidOperationException or FormatException or OverflowException) { rejected = true; }
                         if (!rejected || app.Count != previous) throw new Exception("Invalid command changed history");
                         if (app.Execute(DomainSession.Query) != DomainSession.Expected) throw new Exception("Unexpected state");
+                        Recovery.Test(temp.FullName,app.CopyOperations());
                     }
                     using (var restored = new Journal(temp.FullName))
                     {
@@ -53,11 +55,12 @@ internal static class Entry
                 }
                 finally { temp.Delete(true); }
             }
-            if (args.Length != 0 && !(args.Length == 1 && args[0] == "--web")) { Console.Error.WriteLine("Usage: dotnet run --file app/DS9.cs [-- --web | --tour | --self-test | --web-self-test]"); return 2; }
+            if (args.Length != 0 && !(args.Length == 1 && args[0] == "--web") && !(args.Length==2 && args[0]=="--backup")) { Console.Error.WriteLine("Usage: dotnet run --file app/DS9.cs [-- --web | --tour | --self-test | --web-self-test | --backup FILE | --verify-backup FILE]"); return 2; }
             var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (string.IsNullOrWhiteSpace(local)) throw new InvalidOperationException("Local data directory unavailable");
             var directory = Path.Combine(local, "DigitalSolution9", DomainSession.Slug);
             using var journal = new Journal(directory);
+            if(args.Length==2) { Recovery.Export(args[1],journal.CopyOperations(),directory); Console.WriteLine("Recovery copy created. Keep it private; verify it separately."); return 0; }
             if(args.Length==1) { Console.WriteLine("Data directory: "+directory); WebShell.Run(journal); return 0; }
             Console.WriteLine("DS9 | " + DomainSession.Title + " | Local demo");
             Console.WriteLine("Synthetic identifiers only. No real patient, pupil, employee or financial information.");
@@ -91,6 +94,7 @@ internal sealed class Journal : IDisposable
     private readonly FileStream lease;
     private List<string> entries;
     public int Count => entries.Count;
+    public string[] CopyOperations()=>entries.ToArray();
     public string[] Recent() => entries.TakeLast(12).Reverse().ToArray();
     public Journal(string directory)
     {
@@ -423,6 +427,79 @@ internal static class GuidedTour
         }
         b.Append("<section class=\"card verified\"><h2>PASS: expected scenario result verified</h2><p>A representative workflow and rejection were exercised. This is not a comprehensive security or production certification.</p></section></main></body></html>");
         return b.ToString();
+    }
+}
+
+
+internal sealed record RecoveryCapsule(string Schema,string Domain,string CreatedUtc,string[] Operations,string Sha256);
+
+internal static class Recovery
+{
+    private const string Schema="ds9-local-recovery/v1";
+    private const int MaxSize=4_000_000;
+    private static string Digest(string domain,string[] entries) =>
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            JsonSerializer.SerializeToUtf8Bytes(new { schema=Schema, domain, operations=entries })));
+    public static void Export(string destination,string[] entries,string workspace)
+    {
+        var full=Path.GetFullPath(destination);
+        var root=Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace));
+        if(string.Equals(full,root,StringComparison.OrdinalIgnoreCase)||
+           full.StartsWith(root+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Save recovery copies outside the active workspace");
+        var parent=Path.GetDirectoryName(full)??throw new ArgumentException("Destination parent required");
+        if(!Directory.Exists(parent)||(File.GetAttributes(parent)&FileAttributes.ReparsePoint)!=0)
+            throw new IOException("Choose an existing ordinary destination directory");
+        var capsule=new RecoveryCapsule(Schema,DomainSession.Slug,DateTimeOffset.UtcNow.ToString("O"),entries,Digest(DomainSession.Slug,entries));
+        var bytes=JsonSerializer.SerializeToUtf8Bytes(capsule);
+        if(bytes.Length>MaxSize)throw new IOException("Recovery copy exceeds limit");
+        var options=new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None};
+        if(!OperatingSystem.IsWindows())options.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
+        using var stream=new FileStream(full,options);
+        stream.Write(bytes);stream.Flush(true);
+    }
+    public static int Verify(string source)
+    {
+        var info=new FileInfo(source);
+        if(!info.Exists||(info.Attributes&FileAttributes.ReparsePoint)!=0||info.Length>MaxSize)
+            throw new IOException("Invalid recovery file");
+        using var stream=new FileStream(source,FileMode.Open,FileAccess.Read,FileShare.Read);
+        if(stream.Length>MaxSize)throw new IOException("Recovery file exceeds limit");
+        var bytes=new byte[checked((int)stream.Length)];
+        stream.ReadExactly(bytes);
+        if(stream.ReadByte()!=-1)throw new IOException("Recovery file changed during read");
+        var capsule=JsonSerializer.Deserialize<RecoveryCapsule>(bytes)??throw new JsonException("Missing recovery document");
+        if(capsule.Schema!=Schema||capsule.Domain!=DomainSession.Slug||capsule.Operations is null||capsule.Operations.Length>2000||capsule.Sha256 is null||
+           !string.Equals(capsule.Sha256,Digest(capsule.Domain,capsule.Operations),StringComparison.Ordinal))
+            throw new InvalidOperationException("Recovery schema, domain or checksum mismatch");
+        var state=new DomainSession();
+        foreach(var line in capsule.Operations)
+            if(!state.Apply(Fields.Parse(line)).Mutation)throw new InvalidOperationException("Recovery contains a non-mutating operation");
+        return capsule.Operations.Length;
+    }
+    public static void Test(string directory,string[] entries)
+    {
+        var outside=Directory.CreateTempSubdirectory("ds9-recovery-");
+        try
+        {
+            var file=Path.Combine(outside.FullName,"copy.json");
+            Export(file,entries,directory);
+            if(Verify(file)!=entries.Length)throw new Exception("Recovery replay mismatch");
+            bool refused=false;
+            try{Export(file,entries,directory);}catch(IOException){refused=true;}
+            if(!refused)throw new Exception("Recovery overwrite allowed");
+            refused=false;
+            try{Export(Path.Combine(directory,"forbidden.json"),entries,directory);}catch(ArgumentException){refused=true;}
+            if(!refused)throw new Exception("Recovery output inside workspace allowed");
+            var data=JsonSerializer.Deserialize<RecoveryCapsule>(File.ReadAllBytes(file))!;
+            File.WriteAllBytes(file,JsonSerializer.SerializeToUtf8Bytes(data with{Sha256=new string('0',64)}));
+            refused=false;try{Verify(file);}catch(InvalidOperationException){refused=true;}
+            if(!refused)throw new Exception("Damaged recovery accepted");
+            File.WriteAllBytes(file,JsonSerializer.SerializeToUtf8Bytes(data with{Domain="other-domain"}));
+            refused=false;try{Verify(file);}catch(InvalidOperationException){refused=true;}
+            if(!refused)throw new Exception("Wrong-domain recovery accepted");
+        }
+        finally{outside.Delete(true);}
     }
 }
 
