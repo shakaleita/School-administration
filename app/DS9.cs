@@ -17,6 +17,7 @@ internal static class Entry
         CultureInfo.CurrentUICulture = CultureInfo.InvariantCulture;
         try
         {
+            if (args.Length == 1 && args[0] == "--tour") return GuidedTour.Print();
             if (args.Length == 1 && args[0] == "--web-self-test") { WebShell.Test().GetAwaiter().GetResult(); return 0; }
             if (args.Length == 1 && args[0] == "--self-test")
             {
@@ -52,7 +53,7 @@ internal static class Entry
                 }
                 finally { temp.Delete(true); }
             }
-            if (args.Length != 0 && !(args.Length == 1 && args[0] == "--web")) { Console.Error.WriteLine("Usage: dotnet run --file app/DS9.cs [-- --web | --self-test | --web-self-test]"); return 2; }
+            if (args.Length != 0 && !(args.Length == 1 && args[0] == "--web")) { Console.Error.WriteLine("Usage: dotnet run --file app/DS9.cs [-- --web | --tour | --self-test | --web-self-test]"); return 2; }
             var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (string.IsNullOrWhiteSpace(local)) throw new InvalidOperationException("Local data directory unavailable");
             var directory = Path.Combine(local, "DigitalSolution9", DomainSession.Slug);
@@ -214,6 +215,7 @@ internal static class WebShell
             await next();
         });
         app.MapGet("/",()=>Results.Content(Page(null,0,null,false,[]),"text/html; charset=utf-8"));
+        app.MapGet("/tour",()=>Results.Content(GuidedTour.Html(),"text/html; charset=utf-8"));
         app.MapPost("/login",async (HttpContext context)=>
         {
             if(!string.Equals(context.Request.ContentType?.Split(';')[0].Trim(),"application/x-www-form-urlencoded",StringComparison.OrdinalIgnoreCase))return Results.StatusCode(415);
@@ -270,6 +272,7 @@ internal static class WebShell
 </style></head><body><header><p>DIGITAL SOLUTION 9 / LOCAL WORKSPACE</p><h1>
 """);
         b.Append(H(DomainSession.Title)).Append("</h1></header><main><div class=\"note\">Offline demonstration. Use synthetic identifiers only. Do not enter real personal, clinical, biometric or payment data.</div>");
+        b.Append("<p><a href=\"/tour\">Try the guided engineering tour</a> — no account, no workspace data, live domain checks.</p>");
         if(token is null)
         {
             b.Append("<section class=\"card\"><h2>Open local workspace</h2><p>Copy the temporary access key from the terminal running the application.</p><form action=\"/login\" method=\"post\"><label for=\"key\">Access key</label><input id=\"key\" name=\"token\" type=\"password\" autocomplete=\"off\" required maxlength=\"64\"><button>Unlock</button></form></section>");
@@ -325,6 +328,8 @@ internal static class WebShell
                 using var client=new HttpClient(new HttpClientHandler{AllowAutoRedirect=false}){BaseAddress=new Uri(app.Urls.Single())};
                 using var login=await client.GetAsync("/");
                 if(!login.IsSuccessStatusCode||!login.Headers.Contains("Content-Security-Policy")||(await login.Content.ReadAsStringAsync()).Contains(token,StringComparison.Ordinal))throw new Exception("Login boundary failed");
+                using(var tour=await client.GetAsync("/tour"))
+                    if(!tour.IsSuccessStatusCode||!(await tour.Content.ReadAsStringAsync()).Contains("PASS: expected scenario result verified",StringComparison.Ordinal)||journal.Count!=0)throw new Exception("Isolated tour failed");
                 long nonce=1;
                 using(var signedIn=await client.PostAsync("/login",new FormUrlEncodedContent(new Dictionary<string,string>{{"token",token}})))
                     if(!signedIn.IsSuccessStatusCode||!(await signedIn.Content.ReadAsStringAsync()).Contains("name=\"nonce\" value=\"1\"",StringComparison.Ordinal))throw new Exception("Login form failed");
@@ -363,6 +368,61 @@ internal static class WebShell
             finally{await app.StopAsync();}
         }
         finally{temp.Delete(true);}
+    }
+}
+
+
+internal static class GuidedTour
+{
+    internal sealed record Step(string Kind,string Command,string Result);
+    public static IReadOnlyList<Step> Run()
+    {
+        var state=new DomainSession();
+        var steps=new List<Step>();
+        foreach(var command in DomainSession.Scenario)
+        {
+            var result=state.Apply(Fields.Parse(command));
+            if(!result.Mutation)throw new InvalidOperationException("Expected a committed scenario operation");
+            steps.Add(new("Accepted",command,result.Message));
+        }
+        var before=state.Apply(Fields.Parse(DomainSession.Query));
+        if(before.Mutation||before.Message!=DomainSession.Expected)throw new InvalidOperationException("Scenario state mismatch");
+        bool rejected=false;
+        try { state.Apply(Fields.Parse(DomainSession.Rejected)); }
+        catch(Exception e) when(e is ArgumentException or InvalidOperationException or FormatException or OverflowException)
+        { rejected=true;steps.Add(new("Rejected",DomainSession.Rejected,e.Message)); }
+        if(!rejected)throw new InvalidOperationException("Expected rejection did not occur");
+        var after=state.Apply(Fields.Parse(DomainSession.Query));
+        if(after.Mutation||after.Message!=before.Message)throw new InvalidOperationException("Rejected operation changed the expected state");
+        steps.Add(new("Verified",DomainSession.Query,after.Message));
+        return steps;
+    }
+    public static int Print()
+    {
+        Console.WriteLine("DS9 | "+DomainSession.Title+" | Guided engineering tour");
+        Console.WriteLine("Fresh in-memory synthetic scenario. No local journal opened or written.");
+        foreach(var step in Run())Console.WriteLine($"{step.Kind,-9} {step.Command} => {step.Result}");
+        Console.WriteLine("PASS: scenario, rejection and expected query result");
+        return 0;
+    }
+    public static string Html()
+    {
+        static string H(string s)=>System.Net.WebUtility.HtmlEncode(s);
+        var steps=Run();
+        var b=new System.Text.StringBuilder();
+        b.Append("""
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DS9 | Guided engineering tour</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6fa;color:#17263c;font:16px/1.55 system-ui,sans-serif}header{background:#101f36;color:white;padding:32px max(24px,calc((100vw - 1000px)/2))}header p{margin:0;color:#b9d2ef;font-size:13px;letter-spacing:1.5px}h1{font-size:clamp(26px,5vw,42px);line-height:1.12;margin:10px 0}main{max-width:1048px;margin:auto;padding:24px}.card{background:white;border:1px solid #d8e0eb;border-radius:10px;padding:18px;margin-bottom:12px;overflow-wrap:anywhere}.label{font-size:13px;font-weight:700;text-transform:uppercase;color:#194f87}.rejected{border-left:5px solid #a63824}.verified{border-left:5px solid #237849}code{display:block;background:#eef3f9;padding:12px;border-radius:5px;margin:8px 0;overflow-wrap:anywhere}a{color:#194f87}a:focus-visible{outline:3px solid #f4ad32;outline-offset:2px}
+</style></head><body><header><p>DIGITAL SOLUTION 9 / ENGINEERING TOUR</p><h1>
+""").Append(H(DomainSession.Title)).Append("</h1></header><main><p><a href=\"/\">Back to local workspace</a></p><h2>See the rule engine work</h2><p>These results are executed live against a fresh in-memory domain session. No local workspace data is read or changed.</p>");
+        foreach(var step in steps)
+        {
+            string cls=step.Kind=="Rejected"?"card rejected":step.Kind=="Verified"?"card verified":"card";
+            b.Append("<section class=\"").Append(cls).Append("\"><div class=\"label\">").Append(H(step.Kind)).Append("</div><code>").Append(H(step.Command)).Append("</code><p>").Append(H(step.Result)).Append("</p></section>");
+        }
+        b.Append("<section class=\"card verified\"><h2>PASS: expected scenario result verified</h2><p>A representative workflow and rejection were exercised. This is not a comprehensive security or production certification.</p></section></main></body></html>");
+        return b.ToString();
     }
 }
 
