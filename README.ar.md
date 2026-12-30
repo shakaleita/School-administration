@@ -2,6 +2,10 @@
 
 # إدارة المدارس
 
+
+![مخطط آلية عمل School Administration](docs/portfolio-cover.svg)
+
+
 **الحلول الرقمية 9 | مختبر هندسة البرمجيات**
 
 [النسخة الإنجليزية](README.md) · [تحميل المشروع](https://github.com/shakaleita/School-administration/archive/refs/heads/main.zip) · [نتائج الاختبارات](https://github.com/shakaleita/School-administration/actions)
