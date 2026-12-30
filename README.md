@@ -1,5 +1,26 @@
 # School Administration
 
+<!-- DS9-tour-intro -->
+**Correct attendance records without silently erasing their history.**
+
+Record fictional attendance, apply a revision and reject a stale correction. Verify that the correction history remains consistent.
+
+[Download source ZIP](https://github.com/shakaleita/School-administration/archive/refs/heads/main.zip) · [Quick start](#quick-start) · [Live CI evidence](https://github.com/shakaleita/School-administration/actions)
+
+## See the engineering before installing a database
+
+With the .NET 10 SDK installed, run this from the extracted or cloned repository:
+
+```bash
+dotnet run --file app/DS9.cs -- --tour
+```
+
+The guided tour runs real domain logic in a fresh, in-memory synthetic scenario: successful operations, a deliberately rejected operation and a verified final query. It opens no local journal. To see the same tour in the browser, launch with `--web` and choose **Try the guided engineering tour** before unlocking the workspace.
+
+If this project is useful, star it or share a reproducible improvement suggestion. Explore [the full DS9 portfolio](https://github.com/shakaleita) for related systems.
+<!-- /DS9-tour-intro -->
+
+
 **Digital Solution 9 / .NET 10 Local Workspace**
 
 [DS9](https://digitalsolution9.com/) · [Engineering portfolio](https://digitalsolution9.com/portfolio/dotnet-engineering/) · [Build and security checks](https://github.com/shakaleita/School-administration/actions)
