@@ -1,3 +1,4 @@
+#:sdk Microsoft.NET.Sdk.Web
 #:project ../src/DS9.Domain/DS9.Domain.csproj
 #:property PublishAot=false
 #:property Nullable=enable
@@ -16,6 +17,7 @@ internal static class Entry
         CultureInfo.CurrentUICulture = CultureInfo.InvariantCulture;
         try
         {
+            if (args.Length == 1 && args[0] == "--web-self-test") { WebShell.Test().GetAwaiter().GetResult(); return 0; }
             if (args.Length == 1 && args[0] == "--self-test")
             {
                 var temp = Directory.CreateTempSubdirectory("ds9-check-");
@@ -40,11 +42,12 @@ internal static class Entry
                 }
                 finally { temp.Delete(true); }
             }
-            if (args.Length != 0) { Console.Error.WriteLine("Usage: dotnet run --file app/DS9.cs [-- --self-test]"); return 2; }
+            if (args.Length != 0 && !(args.Length == 1 && args[0] == "--web")) { Console.Error.WriteLine("Usage: dotnet run --file app/DS9.cs [-- --web | --self-test | --web-self-test]"); return 2; }
             var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (string.IsNullOrWhiteSpace(local)) throw new InvalidOperationException("Local data directory unavailable");
             var directory = Path.Combine(local, "DigitalSolution9", DomainSession.Slug);
             using var journal = new Journal(directory);
+            if(args.Length==1) { WebShell.Run(journal); return 0; }
             Console.WriteLine("DS9 | " + DomainSession.Title + " | Local demo");
             Console.WriteLine("Synthetic identifiers only. No real patient, pupil, employee or financial information.");
             Console.WriteLine("Data directory: " + directory);
@@ -77,6 +80,7 @@ internal sealed class Journal : IDisposable
     private readonly FileStream lease;
     private List<string> entries;
     public int Count => entries.Count;
+    public string[] Recent() => entries.TakeLast(12).Reverse().ToArray();
     public Journal(string directory)
     {
         Directory.CreateDirectory(directory);
@@ -162,6 +166,194 @@ internal static class Fields
 }
 
 internal sealed record Result(bool Mutation,string Message);
+
+
+internal static class WebShell
+{
+    private static string H(string s) => System.Net.WebUtility.HtmlEncode(s);
+    private static string Token() => Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+    private static bool Equal(string candidate,string token)
+    {
+        if (candidate.Length != token.Length) return false;
+        return System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+            System.Text.Encoding.UTF8.GetBytes(candidate), System.Text.Encoding.UTF8.GetBytes(token));
+    }
+    private static WebApplication Build(Journal journal,string token)
+    {
+        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [], EnvironmentName = "Production" });
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(o => { o.AddServerHeader=false; o.Listen(System.Net.IPAddress.Loopback,0); o.Limits.MaxRequestBodySize=8192; });
+        var app=builder.Build();
+        long version=0;
+        app.Use(async (context,next) =>
+        {
+            var request=context.Request;
+            var headers=context.Response.Headers;
+            headers["Cache-Control"]="no-store";
+            headers["Pragma"]="no-cache";
+            headers["X-Content-Type-Options"]="nosniff";
+            headers["X-Frame-Options"]="DENY";
+            headers["Referrer-Policy"]="no-referrer";
+            headers["Content-Security-Policy"]="default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+            if(request.Host.Host!="127.0.0.1"||request.Host.Port!=context.Connection.LocalPort||context.Connection.RemoteIpAddress is not { } ip||!System.Net.IPAddress.IsLoopback(ip))
+            { context.Response.StatusCode=403; return; }
+            var origin=request.Headers["Origin"].ToString();
+            if((origin.Length>0 && origin!="http://"+request.Host.Value)||request.Headers["Sec-Fetch-Site"].ToString()=="cross-site")
+            { context.Response.StatusCode=403; return; }
+            await next();
+        });
+        app.MapGet("/",()=>Results.Content(Page(null,0,null,false,[]),"text/html; charset=utf-8"));
+        app.MapPost("/login",async (HttpContext context)=>
+        {
+            if(!context.Request.HasFormContentType)return Results.StatusCode(415);
+            var form=await context.Request.ReadFormAsync();
+            if(form["token"].Count!=1||!Equal(form["token"].ToString(),token))return Results.StatusCode(403);
+            lock(journal){ version=checked(version+1); return Results.Content(Page(token,journal.Count,null,false,journal.Recent(),version),"text/html; charset=utf-8"); }
+        });
+        app.MapPost("/run",async (HttpContext context)=>
+        {
+            if(!context.Request.HasFormContentType)return Results.StatusCode(415);
+            var form=await context.Request.ReadFormAsync();
+            if(form["token"].Count!=1||!Equal(form["token"].ToString(),token))return Results.StatusCode(403);
+            lock(journal)
+            {
+                if(form["nonce"].Count!=1||form["nonce"].ToString()!=version.ToString(CultureInfo.InvariantCulture)||version==0)return Results.StatusCode(409);
+                version=checked(version+1);
+                string message; bool error=false;
+                try
+                {
+                    if(form["op"].Count!=1)throw new ArgumentException("One operation required");
+                    var op=form["op"].ToString();
+                    var spec=Specs().SingleOrDefault(x=>x[0]==op)??throw new ArgumentException("Unknown operation");
+                    var pieces=new List<string>{op};
+                    for(var i=1;i<spec.Length;i++)
+                    {
+                        var value=form["arg"+i].ToString();
+                        if(form["arg"+i].Count!=1||value.Contains('|'))throw new ArgumentException("Invalid field");
+                        if(i==spec.Length-1&&spec[i].EndsWith("-optional",StringComparison.Ordinal)&&string.IsNullOrWhiteSpace(value))break;
+                        pieces.Add(value);
+                    }
+                    string command=string.Join("|",pieces);
+                    message=journal.Execute(command);
+                }
+                catch(Exception e) when(e is ArgumentException or InvalidOperationException or FormatException or OverflowException)
+                {message="Rejected: "+e.Message;error=true;}
+                catch(Exception e) when(e is IOException or UnauthorizedAccessException)
+                {message="Storage operation failed. Stop the application and inspect the local data directory.";error=true;}
+                return Results.Content(Page(token,journal.Count,message,error,journal.Recent(),version),"text/html; charset=utf-8");
+            }
+        });
+        return app;
+    }
+    private static string[][] Specs()=>DomainSession.Help.Replace("id[|prerequisite]","id|prerequisite-optional",StringComparison.Ordinal)
+        .Split(';',StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries)
+        .Select(x=>x.Split('|',StringSplitOptions.TrimEntries)).ToArray();
+    private static string Page(string? token,int count,string? message,bool error,string[] recent,long version=0)
+    {
+        var b=new System.Text.StringBuilder();
+        b.Append("""
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Digital Solution 9 | Local application</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6fa;color:#17263c;font:16px/1.55 system-ui,sans-serif}header{background:#101f36;color:white;padding:32px max(24px,calc((100vw - 1120px)/2))}header p{margin:0;color:#b9d2ef;font-size:13px;letter-spacing:1.5px}h1{font-size:clamp(26px,5vw,42px);margin:10px 0 0;line-height:1.12}main{max-width:1168px;margin:auto;padding:24px}h2{font-size:20px;margin:0 0 10px}h3{font-size:17px;margin:0 0 12px;text-transform:capitalize}.note{padding:15px;background:#e5eef8;border-left:4px solid #2866a4;margin-bottom:20px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr));gap:14px}.card{background:white;border:1px solid #d8e0eb;border-radius:10px;padding:20px;min-width:0}.result{background:#e9f4eb;border-left:4px solid #237849;padding:14px;margin:18px 0;overflow-wrap:anywhere}.error{background:#fff1ed;border-color:#a63824}label{display:block;font-weight:600;font-size:14px;margin-top:12px}input{width:100%;margin:5px 0 12px;padding:11px;border:1px solid #8c9bb0;border-radius:6px;font:inherit}button{border:0;border-radius:6px;background:#194f87;color:white;padding:11px 15px;font:inherit;font-weight:650;cursor:pointer}button:focus-visible,input:focus-visible,a:focus-visible{outline:3px solid #f4ad32;outline-offset:2px}code{overflow-wrap:anywhere}li{margin:7px 0}footer{margin:20px 0;color:#4c5c73;font-size:14px}a{color:#194f87}
+</style></head><body><header><p>DIGITAL SOLUTION 9 / LOCAL WORKSPACE</p><h1>
+""");
+        b.Append(H(DomainSession.Title)).Append("</h1></header><main><div class=\"note\">Offline demonstration. Use synthetic identifiers only. Do not enter real personal, clinical, biometric or payment data.</div>");
+        if(token is null)
+        {
+            b.Append("<section class=\"card\"><h2>Open local workspace</h2><p>Copy the temporary access key from the terminal running the application.</p><form action=\"/login\" method=\"post\"><label for=\"key\">Access key</label><input id=\"key\" name=\"token\" type=\"password\" autocomplete=\"off\" required maxlength=\"64\"><button>Unlock</button></form></section>");
+        }
+        else
+        {
+            b.Append("<section class=\"card\"><h2>Workspace overview</h2><p>").Append(count).Append(" committed operations. Data is stored locally on this computer.</p></section>");
+            if(message is not null)b.Append(error?"<p class=\"result error\" role=\"alert\">":"<p class=\"result\" role=\"status\">").Append(H(message)).Append("</p>");
+            b.Append("<h2 style=\"margin-top:22px\">Operations</h2><div class=\"grid\">");
+            foreach(var spec in Specs())
+            {
+                b.Append("<section class=\"card\"><h3>").Append(H(spec[0])).Append("</h3><form method=\"post\" action=\"/run\"><input type=\"hidden\" name=\"token\" value=\"").Append(H(token)).Append("\"><input type=\"hidden\" name=\"nonce\" value=\"").Append(version).Append("\"><input type=\"hidden\" name=\"op\" value=\"").Append(H(spec[0])).Append("\">");
+                for(int i=1;i<spec.Length;i++)
+                {
+                    string id=spec[0]+"-"+i;
+                    b.Append("<label for=\"").Append(H(id)).Append("\">").Append(H(spec[i].Replace('-', ' '))).Append("</label><input id=\"").Append(H(id)).Append("\" name=\"arg").Append(i).Append("\" maxlength=\"100\" autocomplete=\"off\"").Append(spec[i].EndsWith("-optional",StringComparison.Ordinal)?"":" required").Append(">");
+                }
+                b.Append("<button type=\"submit\">").Append(H(spec[0])).Append("</button></form></section>");
+            }
+            b.Append("</div><section class=\"card\" style=\"margin-top:20px\"><h2>Recent committed operations</h2>");
+            if(recent.Length==0)b.Append("<p>No operations yet.</p>");
+            else { b.Append("<ol>");foreach(var line in recent)b.Append("<li><code>").Append(H(line)).Append("</code></li>");b.Append("</ol>"); }
+            b.Append("</section>");
+        }
+        b.Append("<footer>DS9 .NET 10 · Single-user local workspace · Close the terminal to stop. No remote deployment.</footer></main></body></html>");
+        return b.ToString();
+    }
+    public static void Run(Journal journal)
+    {
+        string token=Token();
+        var app=Build(journal,token);
+        app.Start();
+        try
+        {
+            Console.WriteLine("Open "+app.Urls.Single()+" in your browser.");
+            Console.WriteLine("Temporary access key: "+token);
+            Console.WriteLine("Press Ctrl+C to stop. Do not share the key or use real data.");
+            app.WaitForShutdown();
+        }
+        finally { app.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+    }
+    public static async Task Test()
+    {
+        var temp=Directory.CreateTempSubdirectory("ds9-web-");
+        try
+        {
+            using var journal=new Journal(temp.FullName);
+            string token=Token();
+            await using var app=Build(journal,token);
+            await app.StartAsync();
+            try
+            {
+                using var client=new HttpClient(new HttpClientHandler{AllowAutoRedirect=false}){BaseAddress=new Uri(app.Urls.Single())};
+                using var login=await client.GetAsync("/");
+                if(!login.IsSuccessStatusCode||!login.Headers.Contains("Content-Security-Policy")||(await login.Content.ReadAsStringAsync()).Contains(token,StringComparison.Ordinal))throw new Exception("Login boundary failed");
+                long nonce=1;
+                using(var signedIn=await client.PostAsync("/login",new FormUrlEncodedContent(new Dictionary<string,string>{{"token",token}})))
+                    if(!signedIn.IsSuccessStatusCode||!(await signedIn.Content.ReadAsStringAsync()).Contains("name=\"nonce\" value=\"1\"",StringComparison.Ordinal))throw new Exception("Login form failed");
+                async Task<HttpResponseMessage> Send(string key,string command,string? origin=null,string? host=null)
+                {
+                    var pieces=Fields.Parse(command);
+                    var fields=new Dictionary<string,string>{{"token",key},{"nonce",nonce.ToString(CultureInfo.InvariantCulture)},{"op",pieces[0]}};
+                    var spec=Specs().Single(x=>x[0]==pieces[0]);
+                    for(int i=1;i<spec.Length;i++)fields.Add("arg"+i,i<pieces.Length?pieces[i]:"");
+                    using var request=new HttpRequestMessage(HttpMethod.Post,"/run"){Content=new FormUrlEncodedContent(fields)};
+                    if(origin is not null)request.Headers.Add("Origin",origin);
+                    if(host is not null)request.Headers.Host=host;
+                    return await client.SendAsync(request);
+                }
+                using(var denied=await Send("bad",DomainSession.Scenario[0]))
+                    if((int)denied.StatusCode!=403||journal.Count!=0)throw new Exception("Unauthorized operation");
+                using(var cross=await Send(token,DomainSession.Scenario[0],"https://example.invalid"))
+                    if((int)cross.StatusCode!=403||journal.Count!=0)throw new Exception("Origin boundary failed");
+                using(var host=await Send(token,DomainSession.Scenario[0],null,"example.invalid"))
+                    if((int)host.StatusCode!=403||journal.Count!=0)throw new Exception("Host boundary failed");
+                foreach(var line in DomainSession.Scenario)
+                {
+                    using var response=await Send(token,line);
+                    if(!response.IsSuccessStatusCode||(await response.Content.ReadAsStringAsync()).Contains("Rejected:",StringComparison.Ordinal))throw new Exception("Expected successful command");
+                    using(var replay=await Send(token,line)) if((int)replay.StatusCode!=409)throw new Exception("Browser replay was not rejected");
+                    nonce++;
+                }
+                int count=journal.Count;
+                using(var invalid=await Send(token,DomainSession.Rejected))
+                    if(!(await invalid.Content.ReadAsStringAsync()).Contains("Rejected:",StringComparison.Ordinal)||journal.Count!=count)throw new Exception("Rejected operation committed");
+                nonce++;
+                using(var query=await Send(token,DomainSession.Query))
+                    if(!(await query.Content.ReadAsStringAsync()).Contains(H(DomainSession.Expected),StringComparison.Ordinal))throw new Exception("Query mismatch");
+                Console.WriteLine("PASS: loopback host/origin restrictions, temporary key, stale form replay, rejected mutation, browser workflow");
+            }
+            finally{await app.StopAsync();}
+        }
+        finally{temp.Delete(true);}
+    }
+}
 
 // DOMAIN-ADAPTER
 internal sealed class DomainSession {
