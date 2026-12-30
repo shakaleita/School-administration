@@ -1,5 +1,7 @@
 # School Administration
 
+[العربية](README.ar.md) · English edition
+
 <!-- DS9-discovery -->
 **School management system in C# and .NET — source code, local demo and automated tests.**
 
