@@ -18,3 +18,5 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - run: dotnet run --file app/DS9.cs -- --self-test
+
+      - run: dotnet run --file app/DS9.cs -- --web-self-test
