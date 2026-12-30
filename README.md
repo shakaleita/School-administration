@@ -77,6 +77,18 @@ Expected query result: **1 corrections**.
 - `correct|student|date|revision|status|reason`
 - `history`
 
+
+## Recovery lab — export and verify before you need a backup
+
+Stop the browser or terminal session, then export a new recovery copy to an existing directory outside the application workspace:
+
+```powershell
+dotnet run --file app/DS9.cs -- --backup recovery-copy.json
+dotnet run --file app/DS9.cs -- --verify-backup recovery-copy.json
+```
+
+The export uses exclusive creation, a domain-specific schema and SHA-256 over the operations. Verification checks the checksum and replays the operations in an isolated domain session without opening or changing the live journal. It rejects corrupt checksums, mismatched application domains and existing export destinations. This is a plaintext synthetic-data recovery copy, not encrypted storage, a signed audit or an automated restore. Keep it private. Use a trusted destination outside the workspace and do not put any real personal data in the application. The application self-test includes the recovery regression checks.
+
 ## Storage and recovery
 
 The application writes to the operating system's LocalApplicationData directory, under `DigitalSolution9/school-administration/journal-v1.json`. The exact directory is shown on startup. A process-exclusive file lock prevents simultaneous application sessions. Valid mutations are recorded before success is reported; the journal is replayed on launch. Local storage is bounded to 2,000 operations and 2 MB.
