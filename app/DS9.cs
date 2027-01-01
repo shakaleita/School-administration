@@ -19,7 +19,7 @@ internal static class Entry
         {
             if(args.Length==2 && args[0]=="--verify-backup") { Console.WriteLine($"PASS: {Recovery.Verify(args[1])} operations replayed in isolation; no workspace changed."); return 0; }
             if (args.Length == 1 && args[0] == "--tour") return GuidedTour.Print();
-            if (args.Length == 1 && args[0] == "--web-self-test") { WebShell.Test().GetAwaiter().GetResult(); return 0; }
+            if (args.Length == 1 && args[0] == "--web-self-test") { WebShell.Test().GetAwaiter().GetResult(); WebShell.TestBatch().GetAwaiter().GetResult(); return 0; }
             if (args.Length == 1 && args[0] == "--self-test")
             {
                 var temp = Directory.CreateTempSubdirectory("ds9-check-");
@@ -284,8 +284,8 @@ internal static class WebShell
     {
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [], EnvironmentName = "Production" });
         builder.Logging.ClearProviders();
-        builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(o=>{o.ValueCountLimit=16;o.KeyLengthLimit=32;o.ValueLengthLimit=512;});
-        builder.WebHost.ConfigureKestrel(o => { o.AddServerHeader=false; o.Listen(System.Net.IPAddress.Loopback,0); o.Limits.MaxRequestBodySize=8192; });
+        builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(o=>{o.ValueCountLimit=16;o.KeyLengthLimit=32;o.ValueLengthLimit=8192;});
+        builder.WebHost.ConfigureKestrel(o => { o.AddServerHeader=false; o.Listen(System.Net.IPAddress.Loopback,0); o.Limits.MaxRequestBodySize=32768; });
         var app=builder.Build();
         long version=0;
         app.Use(async (context,next) =>
@@ -347,12 +347,44 @@ internal static class WebShell
                 return Results.Content(Page(token,journal.Count,message,error,journal.Recent(),version),"text/html; charset=utf-8");
             }
         });
+        app.MapPost("/batch",async (HttpContext context)=>
+        {
+            if(!string.Equals(context.Request.ContentType?.Split(';')[0].Trim(),"application/x-www-form-urlencoded",StringComparison.OrdinalIgnoreCase))return Results.StatusCode(415);
+            var form=await context.Request.ReadFormAsync();
+            if(form["token"].Count!=1||!Equal(form["token"].ToString(),token))return Results.StatusCode(403);
+            lock(journal)
+            {
+                if(form["nonce"].Count!=1||form["nonce"].ToString()!=version.ToString(CultureInfo.InvariantCulture)||version==0)return Results.StatusCode(409);
+                version=checked(version+1);
+                string text=form["commands"].ToString();
+                string? message=null; bool error=false; BatchPlan? preview=null;
+                try
+                {
+                    if(form["commands"].Count!=1||text.Length>6000||form["mode"].Count!=1)throw new ArgumentException("Invalid batch form");
+                    var commands=JsonSerializer.Deserialize<string[]>(text)??throw new JsonException("Expected a JSON array");
+                    switch(form["mode"].ToString())
+                    {
+                        case "preview": preview=journal.Plan(commands); message="Preview only — no operations committed."; break;
+                        case "commit":
+                            if(form["digest"].Count!=1||form["digest"].ToString().Length!=64)throw new ArgumentException("Review digest required");
+                            journal.ApplyPlan(commands,form["digest"].ToString());
+                            message=$"Committed atomically: {commands.Length} operations.";text="";break;
+                        default:throw new ArgumentException("Unknown batch action");
+                    }
+                }
+                catch(Exception e) when(e is ArgumentException or InvalidOperationException or FormatException or OverflowException or JsonException)
+                {message="Rejected: "+e.Message;error=true;}
+                catch(Exception e) when(e is IOException or UnauthorizedAccessException)
+                {message="Storage operation failed. Stop the application and inspect the local data directory.";error=true;}
+                return Results.Content(Page(token,journal.Count,message,error,journal.Recent(),version,preview,text),"text/html; charset=utf-8");
+            }
+        });
         return app;
     }
     private static string[][] Specs()=>DomainSession.Help.Replace("id[|prerequisite]","id|prerequisite-optional",StringComparison.Ordinal)
         .Split(';',StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries)
         .Select(x=>x.Split('|',StringSplitOptions.TrimEntries)).ToArray();
-    private static string Page(string? token,int count,string? message,bool error,string[] recent,long version=0)
+    private static string Page(string? token,int count,string? message,bool error,string[] recent,long version=0,BatchPlan? preview=null,string? batchText=null)
     {
         var b=new System.Text.StringBuilder();
         b.Append("""
@@ -372,7 +404,16 @@ internal static class WebShell
         {
             b.Append("<section class=\"card\"><h2>Workspace overview</h2><p>").Append(count).Append(" committed operations. Data is stored locally on this computer.</p></section>");
             if(message is not null)b.Append(error?"<p class=\"result error\" role=\"alert\">":"<p class=\"result\" role=\"status\">").Append(H(message)).Append("</p>");
-            b.Append("<h2 style=\"margin-top:22px\">Operations</h2><div class=\"grid\">");
+            b.Append("<section class=\"card\" style=\"margin-top:20px\"><h2>Batch operations — review before commit</h2><p>Paste a JSON array of 1–100 mutating commands (up to 6,000 characters). Use the isolated tour for examples. Preview changes without writing business records.</p>");
+            b.Append("<form method=\"post\" action=\"/batch\"><input type=\"hidden\" name=\"token\" value=\"").Append(H(token)).Append("\"><input type=\"hidden\" name=\"nonce\" value=\"").Append(version).Append("\"><input type=\"hidden\" name=\"mode\" value=\"preview\"><label for=\"batch-input\">JSON operations</label><textarea id=\"batch-input\" name=\"commands\" rows=\"6\" maxlength=\"6000\" required style=\"width:100%;font:14px monospace;padding:12px;border:1px solid #8c9bb0;border-radius:6px;resize:vertical\">").Append(H(batchText??"")).Append("</textarea><p><button>Preview batch</button></p></form>");
+            if(preview is not null)
+            {
+                b.Append("<section aria-label=\"Reviewed batch\"><h3>Review ").Append(preview.NewOperations).Append(" operations</h3><p>Existing operations: ").Append(preview.ExistingOperations).Append("</p><ol>");
+                foreach(var result in preview.Results)b.Append("<li>").Append(H(result)).Append("</li>");
+                b.Append("</ol><p>Plan SHA-256: <code>").Append(H(preview.PlanSha256)).Append("</code></p>");
+                b.Append("<form method=\"post\" action=\"/batch\"><input type=\"hidden\" name=\"token\" value=\"").Append(H(token)).Append("\"><input type=\"hidden\" name=\"nonce\" value=\"").Append(version).Append("\"><input type=\"hidden\" name=\"mode\" value=\"commit\"><input type=\"hidden\" name=\"digest\" value=\"").Append(H(preview.PlanSha256)).Append("\"><input type=\"hidden\" name=\"commands\" value=\"").Append(H(batchText??"")).Append("\"><button>Commit reviewed batch</button></form></section>");
+            }
+            b.Append("</section><h2 style=\"margin-top:22px\">Operations</h2><div class=\"grid\">");
             foreach(var spec in Specs())
             {
                 b.Append("<section class=\"card\"><h3>").Append(H(spec[0])).Append("</h3><form method=\"post\" action=\"/run\"><input type=\"hidden\" name=\"token\" value=\"").Append(H(token)).Append("\"><input type=\"hidden\" name=\"nonce\" value=\"").Append(version).Append("\"><input type=\"hidden\" name=\"op\" value=\"").Append(H(spec[0])).Append("\">");
@@ -404,6 +445,42 @@ internal static class WebShell
             app.WaitForShutdown();
         }
         finally { app.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+    }
+    public static async Task TestBatch()
+    {
+        var temp=Directory.CreateTempSubdirectory("ds9-web-batch-");
+        try
+        {
+            using var journal=new Journal(temp.FullName);
+            string token=Token();
+            await using var app=Build(journal,token);
+            await app.StartAsync();
+            try
+            {
+                using var client=new HttpClient(){BaseAddress=new Uri(app.Urls.Single())};
+                using var login=await client.PostAsync("/login",new FormUrlEncodedContent(new Dictionary<string,string>{{"token",token}}));
+                if(!login.IsSuccessStatusCode)throw new Exception("Batch login failed");
+                string commands=JsonSerializer.Serialize(DomainSession.Scenario);
+                async Task<HttpResponseMessage> Post(string key,int nonce,string mode,string digest="",string? payload=null)
+                    =>await client.PostAsync("/batch",new FormUrlEncodedContent(new Dictionary<string,string>{{"token",key},{"nonce",nonce.ToString(CultureInfo.InvariantCulture)},{"mode",mode},{"commands",payload??commands},{"digest",digest}}));
+                using(var denied=await Post("bad",1,"preview"))if((int)denied.StatusCode!=403)throw new Exception("Batch auth failed");
+                using(var invalid=await Post(token,1,"preview",payload:"[null]"))
+                    if(!(await invalid.Content.ReadAsStringAsync()).Contains("Rejected:",StringComparison.Ordinal)||journal.Count!=0)throw new Exception("Invalid batch accepted");
+                using(var preview=await Post(token,2,"preview"))
+                    if(!(await preview.Content.ReadAsStringAsync()).Contains("Commit reviewed batch",StringComparison.Ordinal)||journal.Count!=0)throw new Exception("Preview failed");
+                var digest=journal.Plan(DomainSession.Scenario).PlanSha256;
+                using(var stale=await Post(token,2,"commit",digest))if((int)stale.StatusCode!=409||journal.Count!=0)throw new Exception("Stale form accepted");
+                using(var bad=await Post(token,3,"commit",new string('0',64)))
+                    if(!(await bad.Content.ReadAsStringAsync()).Contains("Rejected:",StringComparison.Ordinal)||journal.Count!=0)throw new Exception("Bad digest accepted");
+                using(var review=await Post(token,4,"preview"))if(!review.IsSuccessStatusCode)throw new Exception("Second preview failed");
+                using(var applied=await Post(token,5,"commit",digest))
+                    if(!(await applied.Content.ReadAsStringAsync()).Contains("Committed atomically:",StringComparison.Ordinal)||journal.Count!=DomainSession.Scenario.Length||journal.Execute(DomainSession.Query)!=DomainSession.Expected)throw new Exception("Batch commit failed");
+                using(var repeat=await Post(token,5,"commit",digest))if((int)repeat.StatusCode!=409)throw new Exception("Batch replay accepted");
+                Console.WriteLine("PASS: authenticated browser batch preview, rejected invalid input, stale form and digest protection, atomic commit");
+            }
+            finally{await app.StopAsync();}
+        }
+        finally{temp.Delete(true);}
     }
     public static async Task Test()
     {
