@@ -25,6 +25,7 @@ internal static class Entry
                 var temp = Directory.CreateTempSubdirectory("ds9-check-");
                 try
                 {
+                    Batch.Test();
                     using (var app = new Journal(temp.FullName))
                     {
                         bool locked=false;
@@ -55,11 +56,18 @@ internal static class Entry
                 }
                 finally { temp.Delete(true); }
             }
-            if (args.Length != 0 && !(args.Length == 1 && args[0] == "--web") && !(args.Length==2 && args[0]=="--backup")) { Console.Error.WriteLine("Usage: dotnet run --file app/DS9.cs [-- --web | --tour | --self-test | --web-self-test | --backup FILE | --verify-backup FILE]"); return 2; }
+            if (args.Length != 0 && !(args.Length == 1 && args[0] == "--web") && !(args.Length==2 && (args[0]=="--backup" || args[0]=="--plan")) && !(args.Length==3 && args[0]=="--apply")) { Console.Error.WriteLine("Usage: dotnet run --file app/DS9.cs [-- --web | --tour | --self-test | --web-self-test | --backup FILE | --verify-backup FILE | --plan FILE | --apply FILE PLAN_SHA256]"); return 2; }
             var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (string.IsNullOrWhiteSpace(local)) throw new InvalidOperationException("Local data directory unavailable");
             var directory = Path.Combine(local, "DigitalSolution9", DomainSession.Slug);
             using var journal = new Journal(directory);
+            if(args.Length>=2 && args[0] is "--plan" or "--apply") {
+                var commands=Batch.Read(args[1]);
+                var plan=journal.Plan(commands);
+                if(args[0]=="--apply") { journal.ApplyPlan(commands,args[2]); Console.WriteLine("Committed atomically: "+commands.Length+" operations."); }
+                else { Console.WriteLine(JsonSerializer.Serialize(plan,new JsonSerializerOptions{WriteIndented=true})); Console.WriteLine("Preview only. Apply with the displayed PlanSha256."); }
+                return 0;
+            }
             if(args.Length==2) { Recovery.Export(args[1],journal.CopyOperations(),directory); Console.WriteLine("Recovery copy created. Keep it private; verify it separately."); return 0; }
             if(args.Length==1) { Console.WriteLine("Data directory: "+directory); WebShell.Run(journal); return 0; }
             Console.WriteLine("DS9 | " + DomainSession.Title + " | Local demo");
@@ -139,6 +147,11 @@ internal sealed class Journal : IDisposable
         if (!result.Mutation) return result.Message;
         if (entries.Count >= Limit) throw new InvalidOperationException("Local journal capacity reached");
         var candidate = new List<string>(entries) { line.Trim() };
+        Persist(candidate);
+        return result.Message;
+    }
+    private void Persist(List<string> candidate)
+    {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(candidate);
         if (bytes.Length > MaxBytes) throw new InvalidOperationException("Journal capacity reached");
         var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -150,9 +163,83 @@ internal sealed class Journal : IDisposable
             entries = candidate;
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
-        return result.Message;
+    }
+    public BatchPlan Plan(string[] commands)
+    {
+        if(commands.Length is <1 or >100 || entries.Count+commands.Length>Limit)
+            throw new ArgumentException("Batch must contain 1 to 100 operations within journal capacity");
+        var state=Replay();
+        var candidate=new List<string>(entries);
+        var messages=new List<string>();
+        for(int i=0;i<commands.Length;i++)
+        {
+            try
+            {
+                var result=state.Apply(Fields.Parse(commands[i]));
+                if(!result.Mutation)throw new InvalidOperationException("Only new mutating operations are allowed");
+                candidate.Add(commands[i].Trim());
+                messages.Add(result.Message);
+            }
+            catch(Exception e) when(e is ArgumentException or InvalidOperationException or FormatException or OverflowException)
+            {throw new InvalidOperationException($"Batch operation {i+1} rejected: {e.Message}",e);}
+        }
+        if(JsonSerializer.SerializeToUtf8Bytes(candidate).Length>MaxBytes)throw new InvalidOperationException("Journal capacity reached");
+        string digest=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new {schema="ds9-batch/v1",domain=DomainSession.Slug,baseEntries=entries,commands})));
+        return new BatchPlan(entries.Count,commands.Length,digest,messages.ToArray());
+    }
+    public void ApplyPlan(string[] commands,string expected)
+    {
+        var plan=Plan(commands);
+        if(!string.Equals(plan.PlanSha256,expected,StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Plan changed; preview again before applying");
+        Persist(new List<string>(entries.Concat(commands.Select(s=>s.Trim()))));
     }
     public void Dispose() => lease.Dispose();
+}
+
+internal sealed record BatchPlan(int ExistingOperations,int NewOperations,string PlanSha256,string[] Results);
+internal static class Batch
+{
+    public static string[] Read(string file)
+    {
+        var info=new FileInfo(file);
+        if(!info.Exists||(info.Attributes&FileAttributes.ReparsePoint)!=0||info.Length>128_000)throw new IOException("Invalid batch file");
+        using var stream=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.Read);
+        if(stream.Length>128_000)throw new IOException("Batch exceeds size limit");
+        var bytes=new byte[checked((int)stream.Length)];
+        stream.ReadExactly(bytes);
+        if(stream.ReadByte()!=-1)throw new IOException("Batch changed during read");
+        return JsonSerializer.Deserialize<string[]>(bytes)??throw new JsonException("Expected a JSON array of command strings");
+    }
+    public static void Test()
+    {
+        var temp=Directory.CreateTempSubdirectory("ds9-batch-");
+        try
+        {
+            var file=Path.Combine(temp.FullName,"journal-v1.json");
+            using(var j=new Journal(temp.FullName))
+            {
+                bool rejected=false;
+                try{j.Plan([..DomainSession.Scenario,DomainSession.Rejected]);}catch(InvalidOperationException){rejected=true;}
+                if(!rejected||j.Count!=0||File.Exists(file))throw new Exception("Failed batch changed journal");
+                var plan=j.Plan(DomainSession.Scenario);
+                if(j.Count!=0||File.Exists(file))throw new Exception("Preview wrote journal");
+                rejected=false;
+                try{j.ApplyPlan(DomainSession.Scenario,new string('0',64));}catch(InvalidOperationException){rejected=true;}
+                if(!rejected||File.Exists(file))throw new Exception("Wrong plan accepted");
+                j.ApplyPlan(DomainSession.Scenario,plan.PlanSha256);
+                if(j.Count!=DomainSession.Scenario.Length||j.Execute(DomainSession.Query)!=DomainSession.Expected)throw new Exception("Batch final state mismatch");
+                var before=File.ReadAllBytes(file);
+                rejected=false;try{j.ApplyPlan(DomainSession.Scenario,plan.PlanSha256);}catch(InvalidOperationException){rejected=true;}
+                if(!rejected||!before.SequenceEqual(File.ReadAllBytes(file)))throw new Exception("Repeated plan altered journal");
+                rejected=false;try{j.Plan([DomainSession.Query]);}catch(InvalidOperationException){rejected=true;}
+                if(!rejected)throw new Exception("Read-only batch accepted");
+            }
+            using var restored=new Journal(temp.FullName);
+            if(restored.Execute(DomainSession.Query)!=DomainSession.Expected)throw new Exception("Batch restart mismatch");
+        }
+        finally{temp.Delete(true);}
+    }
 }
 
 internal static class Fields
