@@ -619,8 +619,24 @@ internal static class Recovery
         if(bytes.Length>MaxSize)throw new IOException("Recovery copy exceeds limit");
         var options=new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None};
         if(!OperatingSystem.IsWindows())options.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
-        using var stream=new FileStream(full,options);
-        stream.Write(bytes);stream.Flush(true);
+        // Keep incomplete writes away from the requested recovery filename.
+        var staged=Path.Combine(parent,Path.GetRandomFileName());
+        var created=false;
+        try
+        {
+            using(var stream=new FileStream(staged,options))
+            {
+                created=true;
+                stream.Write(bytes);
+                stream.Flush(true);
+            }
+            File.Move(staged,full,overwrite:false);
+            created=false;
+        }
+        finally
+        {
+            if(created)File.Delete(staged);
+        }
     }
     public static int Verify(string source)
     {
@@ -652,6 +668,8 @@ internal static class Recovery
             bool refused=false;
             try{Export(file,entries,directory);}catch(IOException){refused=true;}
             if(!refused)throw new Exception("Recovery overwrite allowed");
+            if(Directory.GetFiles(outside.FullName).Length!=1 || Verify(file)!=entries.Length)
+                throw new Exception("Failed export left debris or damaged the original");
             refused=false;
             try{Export(Path.Combine(directory,"forbidden.json"),entries,directory);}catch(ArgumentException){refused=true;}
             if(!refused)throw new Exception("Recovery output inside workspace allowed");
