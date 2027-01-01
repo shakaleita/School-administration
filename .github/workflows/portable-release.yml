@@ -1,0 +1,85 @@
+name: Portable application packages
+on:
+  push:
+    branches: [main]
+    paths: ['app/**','src/**','tests/**','.github/workflows/portable-release.yml']
+  workflow_dispatch:
+    inputs:
+      upload_packages:
+        description: 'Upload portable archives (7-day retention)'
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+            exe: DS9.exe
+          - os: ubuntu-latest
+            rid: linux-x64
+            exe: DS9
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Select installed .NET 10 SDK
+        shell: pwsh
+        run: |
+          $sdk = (dotnet --list-sdks | ForEach-Object { ($_ -split " ")[0] } | Where-Object { $_ -match "^10\.0\.\d+$" } | Sort-Object { [version]$_ } | Select-Object -Last 1)
+          if (!$sdk) { throw "No .NET 10 SDK installed" }
+          @{sdk=@{version=$sdk;rollForward="disable"}} | ConvertTo-Json | Set-Content global.json
+          dotnet --version
+      - name: Publish self-contained local application
+        shell: pwsh
+        run: |
+          dotnet publish app/DS9.cs -c Release -r ${{ matrix.rid }} --self-contained true -p:PublishAot=false -p:PublishTrimmed=false -o "$PWD/dist/app"
+          if ($LASTEXITCODE -ne 0) { throw "Publish failed" }
+      - name: Verify packaged executable
+        shell: pwsh
+        run: |
+          & "./dist/app/${{ matrix.exe }}" --self-test
+          if ($LASTEXITCODE -ne 0) { throw "Self-test failed" }
+          & "./dist/app/${{ matrix.exe }}" --web-self-test
+          if ($LASTEXITCODE -ne 0) { throw "HTTP self-test failed" }
+          & "./dist/app/${{ matrix.exe }}" --tour
+          if ($LASTEXITCODE -ne 0) { throw "Guided tour failed" }
+      - name: Prepare launchers and checksums
+        shell: pwsh
+        run: |
+          Copy-Item README.md,README.ar.md dist/app/
+          if (Test-Path LICENSE) { Copy-Item LICENSE dist/app/PROJECT-LICENSE.txt }
+          if ('${{ matrix.rid }}' -eq 'win-x64') {
+            @('@echo off','cd /d "%~dp0"','DS9.exe --web','pause') | Set-Content -Encoding ascii dist/app/Start-Workspace.cmd
+            @('@echo off','cd /d "%~dp0"','DS9.exe --tour','pause') | Set-Content -Encoding ascii dist/app/Try-Guided-Tour.cmd
+          } else {
+            @('#!/bin/sh','cd -- "$(dirname -- "$0")" || exit 1','exec ./DS9 --web') | Set-Content -Encoding utf8NoBOM dist/app/start-workspace.sh
+            chmod +x dist/app/start-workspace.sh
+          }
+          "Source commit: $env:GITHUB_SHA" | Set-Content dist/app/BUILD.txt
+          if ('${{ matrix.rid }}' -eq 'win-x64') {
+            Compress-Archive -Path dist/app/* -DestinationPath dist/DS9-${{ matrix.rid }}.zip
+          } else {
+            tar -czf dist/DS9-${{ matrix.rid }}.tar.gz -C dist/app .
+            if ($LASTEXITCODE -ne 0) { throw "Archive failed" }
+          }
+          $archive = Get-ChildItem dist -File | Select-Object -First 1
+          $hash = (Get-FileHash -Algorithm SHA256 $archive.FullName).Hash.ToLowerInvariant()
+          "$hash  $($archive.Name)" | Set-Content -Encoding ascii "dist/$($archive.Name).sha256"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && inputs.upload_packages
+        with:
+          name: ${{ github.event.repository.name }}-${{ matrix.rid }}
+          path: |
+            dist/DS9-*.zip
+            dist/DS9-*.tar.gz
+            dist/DS9-*.sha256
+          if-no-files-found: error
+          retention-days: 7
